@@ -48,6 +48,7 @@
 #include <iostream>
 #include <list>
 #include <list>
+#include <chrono>
 #include <math.h>
 #include <memory>
 #include <thread>
@@ -1411,7 +1412,11 @@ namespace rr {
     }
 
     void RoadRunner::load(const std::string &uriOrSbml, const Dictionary *dict) {
+        // TIMING: file I/O
+        auto t_io_start = std::chrono::high_resolution_clock::now();
         std::string currentSBML = SBMLReader::read(uriOrSbml);
+        auto t_io_end = std::chrono::high_resolution_clock::now();
+        double io_sec = std::chrono::duration<double>(t_io_end - t_io_start).count();
 
         // chomp any leading or trailing whitespace
         currentSBML = trim(currentSBML);
@@ -1438,6 +1443,9 @@ namespace rr {
             // the following lines load and compile the model. If anything fails here,
             // we validate the model to provide explicit details about where it
             // failed. Its *VERY* expensive to pre-validate the model.
+
+            // TIMING: SBML parsing
+            auto t_parse_start = std::chrono::high_resolution_clock::now();
             libsbml::SBMLReader reader;
             rrMtx.lock();
             libsbml::SBMLDocument* doc = reader.readSBMLFromString(currentSBML);
@@ -1447,8 +1455,17 @@ namespace rr {
 
             // Fix various problems that might occur in incomplete SBML models.  This makes it out of sync with the md5 hash, but the hash still maps to a unique document.
             fixMissingStoichAndMath(impl->document.get());
+            auto t_parse_end = std::chrono::high_resolution_clock::now();
+            double parse_sec = std::chrono::duration<double>(t_parse_end - t_parse_start).count();
 
+            // TIMING: LLVM codegen
+            auto t_codegen_start = std::chrono::high_resolution_clock::now();
             impl->model.reset(ExecutableModelFactory::createModel(impl->document.get(), md5, &impl->loadOpt));
+            auto t_codegen_end = std::chrono::high_resolution_clock::now();
+            double codegen_sec = std::chrono::duration<double>(t_codegen_end - t_codegen_start).count();
+
+            // Log timing breakdown
+            rrLog(Logger::LOG_NOTICE) << "RR_TIMING: io=" << io_sec << " parse=" << parse_sec << " codegen=" << codegen_sec;
         } catch (const rr::UninitializedValueException &e) {
             // catch specifically for UninitializedValueException, otherwise for some
             // reason the message is erased, and an 'unknown error' is displayed to the user.

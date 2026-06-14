@@ -7,9 +7,27 @@ into existing simulation platforms or may be used a stand alone simulation and a
 package.
 """
 
+import time as _time
+_warmup_start = _time.perf_counter()
+
 from .roadrunner import *
 
 __version__ = roadrunner.getVersionStr(VERSIONSTR_BASIC)
+
+#: Per-process RoadRunner warmup cost, in seconds.
+#:
+#: Wall-clock time to import the roadrunner extension -- i.e. the dlopen of the
+#: ~48 MB, statically-linked _roadrunner.so (LLVM + libSBML + SUNDIALS) plus its
+#: C++ static initializers. This is a one-time per-process cost that is otherwise
+#: invisible to a sweep which starts its clock after ``import roadrunner``.
+#: Measured once, here, on first import.
+#:
+#: Note: the JIT engine warmup (~2-3 ms) and CVODE first-integration setup
+#: (~0.1 ms) are NOT included here -- they are bundled into the first model load
+#: (see RoadRunner.getLoadTimings(): codegen_sec + jit_sec) and the first
+#: simulate() call, respectively. Time per-model and per-integration costs around
+#: those calls; warm up the integrator before timing to get the steady-state cost.
+__warmup_sec__ = _time.perf_counter() - _warmup_start
 
 def runTests(testDir=None):
     try:

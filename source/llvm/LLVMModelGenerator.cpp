@@ -20,7 +20,9 @@
 #include "Random.h"
 #include <rrLogger.h>
 #include <rrUtils.h>
+#include <rrLoadTimings.h>
 #include <Poco/Mutex.h>
+#include <chrono>
 
 #ifdef _MSC_VER
 #pragma warning(disable: 4146)
@@ -244,14 +246,20 @@ namespace rrllvm {
 
         // Do all code generation here. This populates the IR module representing
         // this sbml model.
+        auto codegenStart = std::chrono::steady_clock::now();
         codeGeneration(*modelGeneratorContext, options);
+        rr::lastLoadTimings().codegen_sec =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - codegenStart).count();
 
         /**
          * Adds the module and context which is owned by the Jit
          * to the developing LLVM IR module.
          * In some Jit's (MCJit), this also triggers llvm IR optimization
          */
+        auto jitStart = std::chrono::steady_clock::now();
         modelGeneratorContext->getJitNonOwning()->addModule();
+        rr::lastLoadTimings().jit_sec =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - jitStart).count();
 
         LLVMModelData* modelData = createModelData(modelGeneratorContext->getModelDataSymbols(),
             modelGeneratorContext->getRandom(), modelGeneratorContext->getNumPiecewiseTriggers());
@@ -408,6 +416,14 @@ namespace rrllvm {
     ExecutableModel* LLVMModelGenerator::createModel(const libsbml::SBMLDocument* sbml, const std::string& sbmlMD5, std::uint32_t options) {
         bool forceReCompile = options & LoadSBMLOptions::RECOMPILE;
 
+        // Reset the phases this factory is responsible for. read_sec/parse_sec are
+        // owned by RoadRunner::load and are left untouched here.
+        rr::LoadTimings& timings = rr::lastLoadTimings();
+        timings.interpret_sec = 0;
+        timings.codegen_sec = 0;
+        timings.jit_sec = 0;
+        timings.model_cache_hit = 0;
+
         // if we force recompile, then we don't need to think
         // about locating a previously compiled model
         if (!forceReCompile) {
@@ -430,7 +446,16 @@ namespace rrllvm {
 
             if (sp) {
                 rrLog(Logger::LOG_DEBUG) << "found a cached model for \"" << sbmlMD5 << "\"";
-                return new LLVMExecutableModel(sp, createModelData(*sp->symbols, sp->random, 0));
+                // Served from the in-process model cache: codegen and JIT are
+                // skipped. Record only the (cheap) model-data construction cost as
+                // interpret_sec and flag the hit.
+                timings.model_cache_hit = 1;
+                auto interpretStart = std::chrono::steady_clock::now();
+                ExecutableModel* cachedModel =
+                    new LLVMExecutableModel(sp, createModelData(*sp->symbols, sp->random, 0));
+                timings.interpret_sec =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - interpretStart).count();
+                return cachedModel;
             }
             else {
                 rrLog(Logger::LOG_DEBUG) << "no cached model found for " << sbmlMD5
@@ -448,7 +473,13 @@ namespace rrllvm {
          */
         modelResources->sbmlMD5 = sbmlMD5;
 
+        // Building the ModelGeneratorContext turns the SBML document into the
+        // internal ModelDataSymbols (the "interpret" phase); codegen and JIT
+        // happen later in codeGenAddModuleAndMakeModelData.
+        auto interpretStart = std::chrono::steady_clock::now();
         ModelGeneratorContext modelGeneratorContext(sbml, options, JitFactory::makeJitEngine(options));
+        timings.interpret_sec =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - interpretStart).count();
 
         // name the llvm module
         modelGeneratorContext.getJitNonOwning()->setModuleIdentifier(sbmlMD5);

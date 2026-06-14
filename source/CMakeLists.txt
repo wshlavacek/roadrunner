@@ -113,6 +113,7 @@ set(
         rrGetOptions.h
         rrLogger.h
         rrExecutableModel.h
+        rrLoadTimings.h
         rrRoadRunner.h
         rrRoadRunnerOptions.h
         rrStringUtils.h

@@ -24,6 +24,7 @@
 #include <vector>
 #include <list>
 #include <set>
+#include <unordered_map>
 
 
 namespace ls {
@@ -548,6 +549,20 @@ namespace rr {
          */
         void load(const std::string &uriOrSBML,
                   const Dictionary *options = 0);
+
+        /**
+         * Wall-clock timings (seconds) for the phases of the most recent load().
+         *
+         * Keys: "read_sec" (fetch SBML text), "parse_sec" (libSBML parse),
+         * "interpret_sec" (SBML document -> internal model symbols),
+         * "codegen_sec" (LLVM IR generation), "jit_sec" (JIT compile/materialize),
+         * and "model_cache_hit" (1.0 if the compiled model was served from the
+         * in-process cache so codegen/JIT were skipped, else 0.0).
+         *
+         * Pure measurement; does not affect model state. Values are zero before
+         * the first successful load.
+         */
+        std::unordered_map<std::string, double> getLoadTimings() const;
 
 
         /************************ Selection Ids Species Section ***********************/

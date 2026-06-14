@@ -24,6 +24,7 @@
 #include "rrConstants.h"
 #include "rrException.h"
 #include "rrExecutableModel.h"
+#include "rrLoadTimings.h"
 #include "rrLogger.h"
 #include "rrRoadRunner.h"
 #include "rrSBMLReader.h"
@@ -42,6 +43,7 @@
 #include <sbml/conversion/SBMLLocalParameterConverter.h>
 #include <Poco/File.h>
 #include <assert.h>
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -521,11 +523,27 @@ namespace rr {
 
         friend RoadRunner;
 
+        /**
+         * Wall-clock timings for the last successful load() on this instance.
+         * Copied out of the per-thread accumulator once load() finishes.
+         */
+        LoadTimings loadTimings;
+
     protected:
         std::unique_ptr<ExecutableModel> model;
         std::unique_ptr<libsbml::SBMLDocument> document;
 
     };
+
+
+    LoadTimings& lastLoadTimings() {
+        // One accumulator per thread. RoadRunner::load runs the whole load
+        // (including the LLVM factory it calls) synchronously on the calling
+        // thread, so a thread_local keeps concurrent loads on different threads
+        // from clobbering each other's timings.
+        thread_local LoadTimings timings;
+        return timings;
+    }
 
 
     int RoadRunner::getInstanceCount() {
@@ -1411,7 +1429,15 @@ namespace rr {
     }
 
     void RoadRunner::load(const std::string &uriOrSbml, const Dictionary *dict) {
+        // Fresh accumulator for this load. The LLVM factory, called synchronously
+        // below, fills in the interpret/codegen/JIT phases on this same thread.
+        LoadTimings& timings = lastLoadTimings();
+        timings.reset();
+
+        auto readStart = std::chrono::steady_clock::now();
         std::string currentSBML = SBMLReader::read(uriOrSbml);
+        timings.read_sec =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - readStart).count();
 
         // chomp any leading or trailing whitespace
         currentSBML = trim(currentSBML);
@@ -1440,7 +1466,10 @@ namespace rr {
             // failed. Its *VERY* expensive to pre-validate the model.
             libsbml::SBMLReader reader;
             rrMtx.lock();
+            auto parseStart = std::chrono::steady_clock::now();
             libsbml::SBMLDocument* doc = reader.readSBMLFromString(currentSBML);
+            timings.parse_sec =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - parseStart).count();
             rrMtx.unlock();
             impl->document.reset(doc);
             std::string md5 = rr::getSBMLMD5(currentSBML, (int)impl->loadOpt.modelGeneratorOpt);
@@ -1449,6 +1478,11 @@ namespace rr {
             fixMissingStoichAndMath(impl->document.get());
 
             impl->model.reset(ExecutableModelFactory::createModel(impl->document.get(), md5, &impl->loadOpt));
+
+            // createModel ran the interpret/codegen/JIT phases (or hit the model
+            // cache) on this thread; snapshot the now-complete accumulator before
+            // it can be overwritten by a later load.
+            impl->loadTimings = timings;
         } catch (const rr::UninitializedValueException &e) {
             // catch specifically for UninitializedValueException, otherwise for some
             // reason the message is erased, and an 'unknown error' is displayed to the user.
@@ -1481,6 +1515,18 @@ namespace rr {
         if ((impl->loadOpt.loadFlags & LoadSBMLOptions::NO_DEFAULT_SELECTIONS) == 0) {
             createDefaultSelectionLists();
         }
+    }
+
+    std::unordered_map<std::string, double> RoadRunner::getLoadTimings() const {
+        const LoadTimings& t = impl->loadTimings;
+        return {
+            {"read_sec",        t.read_sec},
+            {"parse_sec",       t.parse_sec},
+            {"interpret_sec",   t.interpret_sec},
+            {"codegen_sec",     t.codegen_sec},
+            {"jit_sec",         t.jit_sec},
+            {"model_cache_hit", t.model_cache_hit},
+        };
     }
 
     bool RoadRunner::createDefaultSelectionLists() {
